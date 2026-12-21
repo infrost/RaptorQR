@@ -33,7 +33,8 @@ interface ReceivedFile {
   mime: string;
 }
 
-type InputMode = 'camera' | 'gif-file';
+type InputMode = 'camera' | 'screen' | 'gif-file';
+type CropRegion = { x: number; y: number; width: number; height: number };
 
 type CSSProps = Record<string, string | number>;
 type DecodeRateSample = { time: number; count: number };
@@ -229,6 +230,10 @@ export function ReceiverPage() {
   const animRef = useRef<number>(0);
   const scanningRef = useRef(false);
   const captureSizeRef = useRef({ width: 0, height: 0 });
+  const cropRef = useRef<CropRegion | null>(null);
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [crop, setCrop] = useState<CropRegion | null>(null);
+
 
   const [inputMode, setInputMode] = useState<InputMode>('camera');
   const [scanning, setScanning] = useState(false);
@@ -461,8 +466,11 @@ export function ReceiverPage() {
     setDecodeSettings((current) => ({ ...current, [key]: value }));
   }, []);
 
-  // ── Start camera scanning ───────────────────────────────────────────────
-  const startCameraScanning = useCallback(async () => {
+  // ── Start camera or screen scanning ────────────────────────────────────
+  const startLiveScanning = useCallback(async () => {
+    cropRef.current = null;
+    setCrop(null);
+
     setError('');
     setReceivedFile(null);
     setReceivedText('');
@@ -486,21 +494,29 @@ export function ReceiverPage() {
     decodedQrCountRef.current = 0;
     decodedQrRateSamplesRef.current = [];
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setError(getCameraUnavailableMessage());
+    const isScreen = inputMode === 'screen';
+    if (isScreen ? !navigator.mediaDevices?.getDisplayMedia : !navigator.mediaDevices?.getUserMedia) {
+      setError(isScreen
+        ? 'Screen capture is unavailable. Use a compatible desktop browser over HTTPS or localhost.'
+        : getCameraUnavailableMessage());
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1280 } },
-        audio: false,
-      });
+      const stream = isScreen
+        ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+        : await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1280 } },
+            audio: false,
+          });
       streamRef.current = stream;
+      if (isScreen) {
+        stream.getVideoTracks()[0]?.addEventListener('ended', () => stopScanning(), { once: true });
+      }
 
       // Check zoom capabilities
       const track = stream.getVideoTracks()[0];
-      if (track) {
+      if (track && !isScreen) {
         const capabilities = track.getCapabilities() as any;
         if (capabilities?.zoom) {
           setHasZoomSupport(true);
@@ -539,9 +555,11 @@ export function ReceiverPage() {
       };
       animRef.current = requestAnimationFrame(loop);
     } catch (err: any) {
-      setError(`Camera error: ${err.message ?? String(err)}`);
+      setError(`${isScreen ? 'Screen capture' : 'Camera'} error: ${err.message ?? String(err)}`);
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     }
-  }, []);
+  }, [inputMode]);
 
   // ── Process GIF file ───────────────────────────────────────────────────
   const handleGifFile = useCallback(async (e: Event) => {
@@ -640,7 +658,52 @@ export function ReceiverPage() {
   }, []);
 
 
-  // ── Capture the full camera frame ─────────────────────────────────────────
+  // ── Crop selection (normalized coordinates, independent of preview size) ──
+  const pointInPreview = (event: PointerEvent) => {
+    const video = videoRef.current;
+    if (!video) return { x: 0, y: 0 };
+    const rect = video.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+    };
+  };
+
+  const beginCrop = (event: PointerEvent) => {
+    if (inputMode !== 'screen' || !scanningRef.current) return;
+    const point = pointInPreview(event);
+    dragStartRef.current = point;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    cropRef.current = null;
+    setCrop(null);
+  };
+
+  const moveCrop = (event: PointerEvent) => {
+    const begin = dragStartRef.current;
+    if (!begin) return;
+    const end = pointInPreview(event);
+    const next = {
+      x: Math.min(begin.x, end.x),
+      y: Math.min(begin.y, end.y),
+      width: Math.abs(end.x - begin.x),
+      height: Math.abs(end.y - begin.y),
+    };
+    setCrop(next);
+    cropRef.current = next;
+  };
+
+  const finishCrop = (event: PointerEvent) => {
+    if (!dragStartRef.current) return;
+    moveCrop(event);
+    dragStartRef.current = null;
+    const current = cropRef.current;
+    if (!current || current.width < 0.01 || current.height < 0.01) {
+      cropRef.current = null;
+      setCrop(null);
+    }
+  };
+
+  // ── Capture live video frame or selected screen region ──────────────────
   const captureFrame = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -652,16 +715,21 @@ export function ReceiverPage() {
 
     const vw = video.videoWidth || 640;
     const vh = video.videoHeight || 640;
+    const region = cropRef.current;
+    const sx = region ? Math.round(region.x * vw) : 0;
+    const sy = region ? Math.round(region.y * vh) : 0;
+    const sw = region ? Math.max(1, Math.min(vw - sx, Math.round(region.width * vw))) : vw;
+    const sh = region ? Math.max(1, Math.min(vh - sy, Math.round(region.height * vh))) : vh;
 
     // Output canvas size: cap at 640 for performance, but preserve aspect ratio
     const maxCanvas = 640;
-    const aspect = vw / vh;
+    const aspect = sw / sh;
     let cw: number, ch: number;
     if (aspect >= 1) {
-      cw = Math.min(vw, maxCanvas);
+      cw = Math.min(sw, maxCanvas);
       ch = Math.round(cw / aspect);
     } else {
-      ch = Math.min(vh, maxCanvas);
+      ch = Math.min(sh, maxCanvas);
       cw = Math.round(ch * aspect);
     }
     if (captureSizeRef.current.width !== cw || captureSizeRef.current.height !== ch) {
@@ -670,7 +738,7 @@ export function ReceiverPage() {
       captureSizeRef.current = { width: cw, height: ch };
     }
 
-    ctx.drawImage(video, 0, 0, vw, vh, 0, 0, cw, ch);
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
     const imageData = ctx.getImageData(0, 0, cw, ch);
     const pixels = imageData.data.buffer as ArrayBuffer;
 
@@ -746,6 +814,12 @@ export function ReceiverPage() {
             onClick={() => { stopScanning(); setInputMode('camera'); }}
           >
             📷 Camera
+          </button>
+          <button
+            style={S.toggleBtn(inputMode === 'screen')}
+            onClick={() => { stopScanning(); setInputMode('screen'); }}
+          >
+            🖥️ Screen
           </button>
           <button
             style={S.toggleBtn(inputMode === 'gif-file')}
@@ -897,9 +971,16 @@ export function ReceiverPage() {
       </div>
 
       {/* ── Camera preview ────────────────────────────────────────────────── */}
-      {inputMode === 'camera' && (
+      {(inputMode === 'camera' || inputMode === 'screen') && (
         <div style={S.section}>
-          <div style={S.label}>Camera</div>
+          <div style={S.label}>{inputMode === 'screen' ? 'Screen capture' : 'Camera'}</div>
+          {inputMode === 'screen' && (
+            <p style={{ fontSize: 12, color: '#8b949e' }}>
+              Select a window or display in the browser permission dialog. Drag on the preview to
+              select a QR region; click Reset region to scan the entire shared image.
+              Screen sharing requires a supported desktop browser and secure context.
+            </p>
+          )}
           <div style={{ marginBottom: 14 }}>
             <div style={{ ...S.row, justifyContent: 'space-between', alignItems: 'baseline' }}>
               <span style={S.label}>Scan rate</span>
@@ -921,15 +1002,28 @@ export function ReceiverPage() {
           </div>
           <div
             ref={videoContainerRef}
-            style={{ position: 'relative', display: 'inline-block', maxWidth: 480, width: '100%' }}
+            onPointerDown={beginCrop}
+            onPointerMove={moveCrop}
+            onPointerUp={finishCrop}
+            onPointerCancel={finishCrop}
+            style={{ position: 'relative', display: 'inline-block', maxWidth: 480, width: '100%', touchAction: inputMode === 'screen' ? 'none' : 'auto', cursor: inputMode === 'screen' && scanning ? 'crosshair' : 'default' }}
           >
             <video ref={videoRef} style={{ width: '100%', borderRadius: 6, background: '#000', display: 'block' }} playsInline muted />
+            {inputMode === 'screen' && crop && (
+              <div style={{
+                position: 'absolute',
+                left: `${crop.x * 100}%`, top: `${crop.y * 100}%`,
+                width: `${crop.width * 100}%`, height: `${crop.height * 100}%`,
+                border: '2px solid #58a6ff', background: 'rgba(88,166,255,0.12)',
+                boxSizing: 'border-box', pointerEvents: 'none',
+              }} />
+            )}
             {/* Scan-region overlay */}
             <div
               style={{
                 position: 'absolute',
                 inset: 0,
-                border: '2px dashed rgba(88, 166, 255, 0.7)',
+                border: inputMode === 'camera' ? '2px dashed rgba(88, 166, 255, 0.7)' : 'none',
                 borderRadius: 8,
                 pointerEvents: 'none',
               }}
@@ -991,12 +1085,17 @@ export function ReceiverPage() {
 
           <div style={{ ...S.row, marginTop: 10 }}>
             {!scanning ? (
-              <button style={S.btn} onClick={startCameraScanning}>
+              <button style={S.btn} onClick={startLiveScanning}>
                 ▶ Start Scan
               </button>
             ) : (
               <button style={S.btnStop} onClick={stopScanning}>
                 ■ Stop Scan
+              </button>
+            )}
+            {inputMode === 'screen' && scanning && (
+              <button style={S.btnSecondary} onClick={() => { cropRef.current = null; setCrop(null); }}>
+                Reset region
               </button>
             )}
             {hasZoomSupport && scanning && (
